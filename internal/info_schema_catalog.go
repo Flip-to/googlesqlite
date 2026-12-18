@@ -87,7 +87,7 @@ func (c *Catalog) aliasInfoSchemaTable(cat *googlesql.SimpleCatalog, path []stri
 		sub := c.getOrCreateSubCatalog(cat, head)
 		fullName := joinDot(path)
 		if !c.existsTable(cat, fullName) {
-			if err := cat.AddTable2(fullName, tbl); err != nil {
+			if err := c.addTable2(cat, fullName, tbl); err != nil {
 				return fmt.Errorf("failed to register INFORMATION_SCHEMA alias %q: %w", fullName, err)
 			}
 		}
@@ -108,7 +108,7 @@ func (c *Catalog) aliasInfoSchemaTable(cat *googlesql.SimpleCatalog, path []stri
 	if c.existsTable(cat, path[0]) {
 		return nil
 	}
-	return cat.AddTable2(path[0], tbl)
+	return c.addTable2(cat, path[0], tbl)
 }
 
 func joinDot(path []string) string {
