@@ -122,6 +122,12 @@ type Catalog struct {
 	// collides across hierarchy levels (e.g. two sub-catalogs both
 	// locally named "INFORMATION_SCHEMA").
 	subCatalogs map[*googlesql.SimpleCatalog]map[string]*googlesql.SimpleCatalog
+	// tableNames mirrors, per SimpleCatalog, the lowercased names the wasm
+	// side holds, so existsTable does not copy the whole name list out of
+	// wasm on every call (it was O(tables) per call and DROP calls it
+	// O(tables x INFORMATION_SCHEMA views) times). Filled lazily from
+	// TableNames(), kept current by addTable2, dropped with the catalog.
+	tableNames map[*googlesql.SimpleCatalog]map[string]struct{}
 	// propertyGraphs records property-graph definitions registered
 	// through CREATE PROPERTY GRAPH. Currently a metadata-only
 	// store; full GRAPH_EXPAND / AGG integration is not yet wired.
@@ -1489,6 +1495,7 @@ func NewCatalog(db *sql.DB) *Catalog {
 		funcMap:              map[string]*FunctionSpec{},
 		tvfMap:               map[string]*TVFSpec{},
 		subCatalogs:          map[*googlesql.SimpleCatalog]map[string]*googlesql.SimpleCatalog{},
+		tableNames:           map[*googlesql.SimpleCatalog]map[string]struct{}{},
 		infoSchemaRegistered: map[string]struct{}{},
 		infoSchemaTables:     map[string]*infoSchemaTableMeta{},
 		propertyGraphs:       map[string]*propertyGraphSpec{},
@@ -1779,7 +1786,7 @@ func (c *Catalog) installWildcardIntoCatalog(cat *googlesql.SimpleCatalog, path 
 		if c.existsTable(cat, path[0]) {
 			return
 		}
-		_ = cat.AddTable2(path[0], table)
+		_ = c.addTable2(cat, path[0], table)
 		return
 	}
 	subName := path[0]
@@ -2183,6 +2190,7 @@ func (c *Catalog) resetCatalog(tables []*TableSpec, functions []*FunctionSpec, t
 	// pressure that pins thousands of catalogs in the wasm heap until
 	// it exhausts and `wasm_alloc` starts returning OOB.
 	c.subCatalogs = map[*googlesql.SimpleCatalog]map[string]*googlesql.SimpleCatalog{}
+	c.tableNames = map[*googlesql.SimpleCatalog]map[string]struct{}{}
 	// Keep the handles of surviving tables only, so a dropped table's
 	// SimpleTable becomes unreachable once the old catalog is released.
 	handles := make(map[*TableSpec]*googlesql.SimpleTable, len(tables))
@@ -2492,7 +2500,7 @@ func (c *Catalog) addTableSpecRecursiveImpl(cat *googlesql.SimpleCatalog, spec *
 		}
 		fullTableName := strings.Join(spec.NamePath, ".")
 		if !c.existsTable(cat, fullTableName) {
-			if err := cat.AddTable2(fullTableName, table); err != nil {
+			if err := c.addTable2(cat, fullTableName, table); err != nil {
 				return fmt.Errorf("failed to register table %q: %w", fullTableName, err)
 			}
 		}
@@ -2515,7 +2523,7 @@ func (c *Catalog) addTableSpecRecursiveImpl(cat *googlesql.SimpleCatalog, spec *
 	if c.existsTable(cat, tableName) {
 		return nil
 	}
-	if err := cat.AddTable2(tableName, table); err != nil {
+	if err := c.addTable2(cat, tableName, table); err != nil {
 		return fmt.Errorf("failed to register table %q: %w", tableName, err)
 	}
 	return nil
@@ -2954,22 +2962,36 @@ func (c *Catalog) existsTVF(cat *googlesql.SimpleCatalog, name string) bool {
 }
 
 func (c *Catalog) existsTable(cat *googlesql.SimpleCatalog, name string) bool {
-	// Checks presence on the *wasm-side* SimpleCatalog via TableNames().
-	// The earlier implementation short-circuited against c.tableMap,
-	// which caused AddTable to be skipped for tables that were already
-	// recorded on the Go side but never propagated into the wasm
-	// catalog — the analyzer then couldn't find them.
-	names, err := cat.TableNames()
-	if err != nil {
-		return false
-	}
-	target := strings.ToLower(name)
-	for _, n := range names {
-		if strings.ToLower(n) == target {
-			return true
+	// Checks presence on the *wasm-side* SimpleCatalog, not on c.tableMap:
+	// a table recorded on the Go side may never have reached the wasm
+	// catalog, and the analyzer then could not find it. The wasm side's
+	// names are copied out once per catalog (TableNames()) and kept in
+	// step by addTable2, the only place that adds a table to one.
+	set, ok := c.tableNames[cat]
+	if !ok {
+		names, err := cat.TableNames()
+		if err != nil {
+			return false
 		}
+		set = make(map[string]struct{}, len(names))
+		for _, n := range names {
+			set[strings.ToLower(n)] = struct{}{}
+		}
+		c.tableNames[cat] = set
 	}
-	return false
+	_, found := set[strings.ToLower(name)]
+	return found
+}
+
+// addTable2 is SimpleCatalog.AddTable2 plus the bookkeeping existsTable reads.
+func (c *Catalog) addTable2(cat *googlesql.SimpleCatalog, name string, table *googlesql.SimpleTable) error {
+	if err := cat.AddTable2(name, table); err != nil {
+		return err
+	}
+	if set, ok := c.tableNames[cat]; ok {
+		set[strings.ToLower(name)] = struct{}{}
+	}
+	return nil
 }
 
 func (c *Catalog) existsFunction(cat *googlesql.SimpleCatalog, name string) bool {
