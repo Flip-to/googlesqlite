@@ -16,7 +16,7 @@ require (
 	github.com/golang/geo v0.0.0-20260505155700-1c5af9662e82
 	github.com/google/go-cmp v0.7.0
 	github.com/google/uuid v1.6.0
-	github.com/klauspost/compress v1.18.2
+	github.com/klauspost/compress v1.20.2
 	github.com/mattn/go-isatty v0.0.20
 	github.com/mattn/go-runewidth v0.0.23
 	github.com/ncruces/go-sqlite3 v0.34.0
